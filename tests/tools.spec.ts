@@ -42,6 +42,8 @@ class FakeHelper implements HelperLike {
       browser_tab: this.tab,
       act: { performed: this.acted },
       focus: { focused: true },
+      window_card: args, window_cmd: args.cycle ? args : null,
+      window_uncard: true,
       windows: this.windowList ?? [CHROME, HOST],
       cursor: { x: 10, y: 10 },
       text: { ...this.foreground, ...this.windowText },
@@ -63,6 +65,8 @@ function setup(options: { vision?: boolean; mode?: Settings['accessMode']; typin
   const settings = { ...SETTINGS, accessMode: options.mode ?? 'per-app', typingMode: options.typing ?? SETTINGS.typingMode, autoScreenshot: options.autoScreenshot ?? SETTINGS.autoScreenshot, autoScreenshotDetail: options.autoScreenshotDetail ?? SETTINGS.autoScreenshotDetail, harnessUrl: options.harnessUrl }
   const overlay = new OverlayController(helper, () => settings, () => {})
   const computer = new Computer(helper, access, overlay, () => settings)
+  overlay.onRelease = () => computer.releaseHeld()
+  const abort = new AbortController()
   const saved: number[] = []
   let cancelled = 0
   const agent = { cancel: () => { cancelled++ } }
@@ -73,12 +77,12 @@ function setup(options: { vision?: boolean; mode?: Settings['accessMode']; typin
       saved.push(shot.width)
       return { attachmentId: `att-${saved.length}`, mediaType: 'image/jpeg', bytes: 4, width: shot.width, height: shot.height } as never
     },
-    context: async () => ({ session: 's1', agent, signal: new AbortController().signal, vision: options.vision ?? true, autoApprove: options.autoApprove ?? false }),
+    context: async () => ({ session: 's1', agent, signal: abort.signal, vision: options.vision ?? true, autoApprove: options.autoApprove ?? false }),
   })
   const tool = (name: string) => tools.find(t => t.name === name)!
   const run = (name: string, args: unknown) => tool(name).execute(args, {} as never) as Promise<{ text: string; image?: { attachmentId: string } }>
   const render = (name: string, value: unknown) => tool(name).output.render({}, value as never)
-  return { helper, overlay, access, run, render, saved, cancelled: () => cancelled }
+  return { helper, overlay, agent, abort, access, run, render, saved, cancelled: () => cancelled }
 }
 
 describe('automatic screenshots when opening apps or switching displays', () => {
@@ -123,7 +127,7 @@ describe('browser host and semantic actions', () => {
     expect(t.helper.calls.some(c => c.cmd === 'act' || c.cmd === 'click')).toBe(false)
   })
 
-  it('blocks input on the Web host and restores its saved tab after control', async () => {
+  it('blocks input on the Web host without selecting it on exit', async () => {
     const t = setup({ mode: 'allow-all', harnessUrl: 'http://127.0.0.1:3080' })
     t.helper.tab = { url: 'localhost:3080/chat', tab: 'host-tab' }
     await expect(t.run('computer', { action: 'key', text: 'ctrl+l' })).rejects.toThrow(/Web tab is protected/)
@@ -132,39 +136,34 @@ describe('browser host and semantic actions', () => {
     t.helper.tab = { url: '', tab: 'different-tab' }
     await t.run('computer', { action: 'key', text: 'ctrl+l' })
     await t.overlay.end()
-    expect(t.helper.calls.find(c => c.cmd === 'focus')?.args).toMatchObject({ hwnd: CHROME.hwnd, pid: CHROME.pid })
-    expect(t.helper.calls.find(c => c.cmd === 'browser_tab' && c.args.select)?.args.select).toBe('host-tab')
+    expect(t.helper.calls.some(c => c.cmd === 'focus')).toBe(false)
+    expect(t.helper.calls.some(c => c.cmd === 'browser_tab' && c.args.select)).toBe(false)
   })
 
-  it('returns focus to the desktop host even in keep mode', async () => {
+  it('does not change layout or focus on keep-mode exit', async () => {
     const t = setup()
     t.helper.foreground = HOST
     await t.overlay.begin(undefined, '')
     t.helper.foreground = CHROME
     await t.overlay.end()
-    expect(t.helper.calls.find(c => c.cmd === 'focus')?.args.hwnd).toBe(HOST.hwnd)
+    expect(t.helper.calls.some(c => ['focus', 'window_cmd', 'window_card', 'window_uncard'].includes(c.cmd))).toBe(false)
   })
 
-  it('returns focus at the first reply chunk and resumes the prior target if the same agent needs another action', async () => {
-    const t = setup()
-    const agent = { cancel() {} }
-    const original = t.helper.call.bind(t.helper)
-    t.helper.call = async <T>(cmd: string, args?: Record<string, unknown>): Promise<T> => {
-      const result = await original<T>(cmd, args)
-      if (cmd === 'focus') t.helper.foreground = args?.hwnd === HOST.hwnd ? HOST : CHROME
-      return result
-    }
+  it('releases held input at the upstream long-reply boundary without changing windows', async () => {
+    const t = setup({ mode: 'allow-all', autoScreenshot: false })
     t.helper.foreground = HOST
-    await t.overlay.begin(agent, '操作 Chrome')
+    await t.overlay.begin(t.agent, '')
     t.helper.foreground = CHROME
-    t.overlay.stream(agent, { type: 'chunk', chunk: { type: 'text-delta', text: '结果开始输出' } })
-    await t.overlay.end(agent, true)
-    expect(t.helper.foreground.hwnd).toBe(HOST.hwnd)
+    await t.run('computer', { action: 'left_mouse_down' })
+    t.overlay.stream(t.agent, { type: 'chunk', chunk: { type: 'text-delta', text: '结果开始输出。'.repeat(50) } })
+    expect(t.overlay.controller).toBeUndefined()
+    await t.overlay.end(t.agent, true)
+    expect(t.helper.calls.filter(c => c.cmd === 'button' && c.args.up === true)).toHaveLength(1)
     expect(t.helper.calls.some(c => c.cmd === 'overlay_hide')).toBe(true)
-    expect(t.helper.calls.some(c => c.cmd === 'pet_finish')).toBe(false)
-    await t.overlay.begin(agent, '继续操作')
-    expect(t.helper.foreground.hwnd).toBe(CHROME.hwnd)
-    await t.overlay.end(agent)
+    t.helper.foreground = HOST // The person chose this window between steps.
+    await t.overlay.begin(t.agent, '继续操作')
+    await t.overlay.end(t.agent)
+    expect(t.helper.calls.some(c => ['focus', 'window_cmd', 'window_card', 'window_uncard'].includes(c.cmd))).toBe(false)
   })
 
   it('waits for visible text in the original window and does not count unreadable text as gone', async () => {
@@ -207,11 +206,45 @@ describe('browser host and semantic actions', () => {
     await expect(t.run('computer', { action: 'key', text: 'alt+F4' })).rejects.toThrow(/shortcuts are protected/)
     await expect(t.run('windows', { action: 'close', hwnd: CHROME.hwnd })).rejects.toThrow(/protected/)
     await t.run('computer', { action: 'key', text: 'Enter' })
+    // The active work tab remains on screen after a reply. Neither that tab nor
+    // an unrelated one may be mistaken for an ordinary, unprotected browser.
+    await t.overlay.end(t.agent, true)
+    await expect(t.run('computer', { action: 'key', text: 'ctrl+w' })).rejects.toThrow(/shortcuts are protected/)
+    expect(t.overlay.isWorkTab(t.agent, { ...CHROME, pid: CHROME.pid + 1 }, 'work-tab')).toBe(false)
+    expect(t.overlay.isWorkTab(t.agent, { ...CHROME, hwnd: CHROME.hwnd + 1 }, 'work-tab')).toBe(false)
+    t.helper.tab = { url: 'https://other.example/', tab: 'other' }
+    await expect(t.run('computer', { action: 'key', text: 'Enter' })).rejects.toThrow(/Web tab is protected/)
+    await t.overlay.begin({ cancel() {} }, 'another session')
+    expect(t.overlay.isWorkTab(t.overlay.controller, CHROME, 'work-tab')).toBe(false)
     t.helper.tab = { url: 'localhost:3080/chat', tab: 'host-tab' }
     await expect(t.run('computer', { action: 'key', text: 'Enter' })).rejects.toThrow(/Web tab is protected/)
     expect(t.helper.calls.filter(c => c.cmd === 'keys')).toHaveLength(1)
     await t.overlay.end()
-    expect(t.helper.calls.find(c => c.cmd === 'browser_tab' && c.args.select)?.args.select).toBe('host-tab')
+    expect(t.helper.calls.some(c => c.cmd === 'browser_tab' && c.args.select)).toBe(false)
+  })
+
+  it.each(['cancel', 'owner change', 'same owner, new run'] as const)('does not adopt or reopen a late tab after %s', async change => {
+    const t = setup({ mode: 'allow-all', harnessUrl: 'http://127.0.0.1:3080' })
+    t.helper.tab = { url: 'localhost:3080/chat', tab: 'host-tab' }
+    const sent = Promise.withResolvers<void>(), reply = Promise.withResolvers<{ tab: string }>()
+    const original = t.helper.call.bind(t.helper)
+    t.helper.call = async <T>(cmd: string, args: Record<string, unknown> = {}) => {
+      if (cmd !== 'browser_open_tab') return original<T>(cmd, args)
+      t.helper.calls.push({ cmd, args }); sent.resolve()
+      return await reply.promise as T
+    }
+    const opening = t.run('open_application', { name: 'https://example.com/' })
+    await sent.promise
+    if (change === 'cancel') t.abort.abort()
+    if (change === 'owner change') await t.overlay.begin({ cancel() {} }, '')
+    if (change === 'same owner, new run') { await t.overlay.end(t.agent, true); await t.overlay.begin(t.agent, '') }
+    reply.resolve({ tab: 'late-tab' })
+    await expect(opening).rejects.toThrow(/changed or was cancelled/)
+    expect(t.overlay.isRememberedWebWindow(CHROME)).toBe(true)
+    expect(t.overlay.isWorkTab(t.overlay.controller, CHROME, 'late-tab')).toBe(false)
+    expect(t.helper.calls.filter(c => c.cmd === 'browser_open_tab')).toHaveLength(1)
+    expect(t.helper.calls.some(c => c.cmd === 'focus' || c.cmd === 'open_url' || c.args.select)).toBe(false)
+    await t.overlay.end()
   })
 
   it('does not silently open a separate window when the current Chrome tab cannot be verified', async () => {
@@ -594,7 +627,7 @@ describe('progress card', () => {
     overlay.stream(agent, { type: 'chunk', chunk: { type: 'reasoning-delta', text: '先打开**微信**' } })
     await overlay.begin(agent, '打开 微信')
     expect(helper.calls.find(c => c.cmd === 'overlay_show')?.args).toMatchObject({ pet: true, thinking: '先打开微信' })
-    expect(helper.calls.some(c => c.cmd === 'window_cmd' && c.args.op === 'minimize')).toBe(true)
+    expect(helper.calls.find(c => c.cmd === 'window_cmd')?.args).toMatchObject({ hwnd: HOST.hwnd, pid: HOST.pid, op: 'minimize', mode: 'minimize' })
     overlay.stream(agent, { type: 'start' })
     overlay.stream(agent, { type: 'chunk', chunk: { type: 'reasoning-delta', text: '找群' } })
     await new Promise(resolve => setTimeout(resolve, 120))

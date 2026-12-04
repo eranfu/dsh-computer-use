@@ -1,26 +1,32 @@
 // End-to-end HelperClient crash/timeout/dispose recovery, on a scratch window.
 import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { HelperClient, useHostedHelper } from '../lib/types/helper-client.js'
+import { HelperClient } from '../lib/types/helper-client.js'
 
 const fixture = spawn(fileURLToPath(new URL('../.smoke/card-recovery.exe', import.meta.url)), ['--window'], { windowsHide: true })
 const lines = createInterface({ input: fixture.stdout })[Symbol.asyncIterator]()
-const hwnd = Number((await lines.next()).value)
+const { hwnd, pid } = JSON.parse((await lines.next()).value)
 const state = async () => { fixture.stdin.write('\n'); return JSON.parse((await lines.next()).value) }
 const before = await state()
-useHostedHelper(true)
 let helper
 try {
-  for (const mode of ['crash', 'timeout', 'dispose', 'dispose-stuck']) {
+  for (const mode of ['crash', 'timeout', 'dispose', 'dispose-stuck', 'minimize-crash']) {
     helper = new HelperClient(console.warn)
-    await helper.call('window_card', { hwnd, x: 200, y: 200, width: 400, height: 300, opacity: 80 })
-    assert.notDeepEqual(await state(), before)
+    if (mode === 'minimize-crash') {
+      assert.equal(before.iconic, false)
+      await helper.call('window_cmd', { hwnd, pid, op: 'minimize', mode: 'minimize', cycle: randomUUID() })
+      assert.equal((await state()).iconic, true, 'an owned minimization must actually occur before the crash')
+    } else {
+      await helper.call('window_card', { hwnd, pid, mode: 'card', cycle: randomUUID(), x: 200, y: 200, width: 400, height: 300, opacity: 80 })
+      assert.notDeepEqual(await state(), before)
+    }
     const child = helper.child
-    if (mode === 'crash') {
+    if (mode === 'crash' || mode === 'minimize-crash') {
       const exited = once(child, 'exit')
       child.kill()
       await exited

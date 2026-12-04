@@ -52,6 +52,14 @@ describe('NativeHelper routing', () => {
     expect(helper.routesNative('displays')).toBe(false)
   })
 
+  it('keeps private minimization on C# without switching screenshots into card mode', async () => {
+    const csharp = fake(), helper = new NativeHelper(csharp, () => {}, () => true, 'koffi.node')
+    for (const cmd of ['window_card', 'window_uncard', 'window_cmd', 'card_opacity', 'window_recover']) expect(helper.routesNative(cmd)).toBe(false)
+    await helper.call('window_cmd', { hwnd: 42, pid: 17, mode: 'minimize', op: 'minimize', cycle: 'mock-cycle' })
+    expect(helper.routesNative('screenshot')).toBe(true)
+    expect(csharp.calls).toEqual(['window_cmd'])
+  })
+
   it('never takes overlay, UI Automation or clipboard commands', () => {
     const helper = new NativeHelper(fake(), () => {}, () => true, 'koffi.node')
     for (const cmd of ['ping', 'overlay_show', 'ui', 'text', 'paste', 'clipboard_get', 'settle', 'launch']) expect(helper.routesNative(cmd)).toBe(false)

@@ -763,10 +763,10 @@ function ComputerUseSection({ ctx }: { ctx: ClientContext }) {
           'DeepSeek Harness 窗口',
           h(Select, {
             label: 'DeepSeek Harness 窗口', disabled, value: draft.hostWindow,
-            options: [{ value: 'pet', label: '迷你进度卡片（推荐）' }, { value: 'card', label: '缩成右下角置顶悬浮卡片' }, { value: 'minimize', label: '最小化' }, { value: 'keep', label: '保持不变' }],
+            options: [{ value: 'keep', label: '保持不变（默认）' }, { value: 'pet', label: '迷你进度卡片' }, { value: 'card', label: '缩成右下角置顶悬浮卡片' }, { value: 'minimize', label: '最小化' }],
             onChange: (value: string) => edit('hostWindow', value as Settings['hostWindow']),
           }),
-          h('span', { style: { ...S.hint, fontWeight: 400 } }, draft.hostWindow === 'pet' ? '支持拖动、按钮悬停提示、暂停/停止与输入新指令；正文输出时自动切回对话。' : '操控结束或正文开始输出时，恢复 DSH 窗口。'),
+          h('span', { style: { ...S.hint, fontWeight: 400 } }, draft.hostWindow === 'keep' ? '开始、回复和结束时都保持当前窗口和标签页，不自动切回对话。' : '回复和结束时恢复已缩小的 DSH 窗口，不切换浏览器标签页。'),
         ),
         h('div', { style: S.label },
           '迷你进度卡片样式',

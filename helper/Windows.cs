@@ -286,97 +286,195 @@ namespace DshComputerUse
             return d;
         }
 
-        // Values live on the target HWND, not in helper memory. A replacement
-        // helper can restore them after a timeout/kill, without stale HWND files.
-        const string CardPrefix = "DSH.ComputerUse.Card.v1.";
-        static readonly string[] CardFields = { "flags", "show", "minX", "minY", "maxX", "maxY", "left", "top", "right", "bottom", "ex", "key", "alpha", "layerFlags" };
-
-        static void SaveCard(IntPtr hwnd)
+        // A snapshot belongs to the window object: destroying/reusing an HWND (even
+        // in the same process) does not transfer its properties to the replacement.
+        const string Prefix = "DSH.ComputerUse.Layout.v2.";
+        const int Card = 1, Minimized = 2, SW_SHOWNOACTIVATE = 4, SW_SHOWMINNOACTIVE = 7;
+        const uint NOACTIVATE = 0x0010, NOOWNERZORDER = 0x0200;
+        static readonly int Self = Process.GetCurrentProcess().Id;
+        // A restarted helper can reuse a PID. EOF owns only cycles this instance saved.
+        static readonly Dictionary<IntPtr, Guid> Active = new Dictionary<IntPtr, Guid>();
+        static bool OwnerExited(int owner)
         {
-            if (Native.GetProp(hwnd, CardPrefix + "owner") != IntPtr.Zero) return;
-            var wp = new Native.WINDOWPLACEMENT(); wp.length = Marshal.SizeOf(wp);
-            if (!Native.GetWindowPlacement(hwnd, ref wp)) throw new Exception("Cannot save host window placement");
-            uint key, flags; byte alpha;
-            Native.GetLayeredWindowAttributes(hwnd, out key, out alpha, out flags);
-            int[] values = { wp.flags, wp.showCmd, wp.ptMinPosition.X, wp.ptMinPosition.Y, wp.ptMaxPosition.X, wp.ptMaxPosition.Y,
-                wp.rcNormalPosition.Left, wp.rcNormalPosition.Top, wp.rcNormalPosition.Right, wp.rcNormalPosition.Bottom,
-                Native.GetWindowLong(hwnd, -20), unchecked((int)key), alpha, unchecked((int)flags) };
-            try {
-                for (int i = 0; i < values.Length; i++)
-                    if (!Native.SetProp(hwnd, CardPrefix + CardFields[i], new IntPtr(values[i]))) throw new Exception("Cannot save host window state");
-                // Commit marker is written last, before any window mutation.
-                if (!Native.SetProp(hwnd, CardPrefix + "owner", new IntPtr(Process.GetCurrentProcess().Id))) throw new Exception("Cannot save host window owner");
-            }
-            catch { ClearCard(hwnd); throw; }
+            if (owner <= 0) return false;
+            try { using (var p = Process.GetProcessById(owner)) return p.HasExited; }
+            catch (ArgumentException) { return true; }
+            catch (Exception) { return false; }
+        }
+        static readonly string[] Fields = { "owner", "pid", "kind", "cycle0", "cycle1", "cycle2", "cycle3", "left", "top", "right", "bottom", "ex", "key", "alpha", "layerFlags", "restoring" };
+        // Serialize cooperating helpers, including an orphan sweep racing a new card.
+        static readonly Mutex LayoutGate = new Mutex(false, @"Local\DSH.ComputerUse.Layout.v2");
+        static T Locked<T>(Func<T> f)
+        {
+            try { if (!LayoutGate.WaitOne(5000)) throw new Exception("Host layout is busy"); }
+            catch (AbandonedMutexException) { } // the former helper died holding the mutex
+            try { return f(); } finally { LayoutGate.ReleaseMutex(); }
         }
 
-        static void ClearCard(IntPtr hwnd)
+        static int Field(IntPtr h, string name) { return Native.GetProp(h, Prefix + name).ToInt32(); }
+        static void Put(IntPtr h, string name, int value)
         {
-            Native.RemoveProp(hwnd, CardPrefix + "owner");
-            foreach (string field in CardFields) Native.RemoveProp(hwnd, CardPrefix + field);
+            if (!Native.SetProp(h, Prefix + name, new IntPtr(value))) throw new Exception("Cannot save host layout: " + name);
+        }
+        static void Clear(IntPtr h) { Active.Remove(h); foreach (string name in Fields) Native.RemoveProp(h, Prefix + name); }
+        static bool SameProcess(IntPtr h, uint pid)
+        {
+            uint actual;
+            return pid != 0 && Native.GetWindowThreadProcessId(h, out actual) != 0 && actual == pid;
+        }
+        static void RequireOwner(IntPtr h, uint pid, Guid cycle, int kind, int owner)
+        {
+            if (!SameProcess(h, pid) || Field(h, "owner") != owner || owner == 0 || Field(h, "pid") != unchecked((int)pid) || Field(h, "kind") != kind || Cycle(h) != cycle)
+                throw new Exception("Original host layout ownership no longer matches");
+        }
+        static Guid Cycle(IntPtr h)
+        {
+            var bytes = new byte[16];
+            for (int i = 0; i < 4; i++) BitConverter.GetBytes(Field(h, "cycle" + i)).CopyTo(bytes, 4 * i);
+            return new Guid(bytes);
+        }
+        static Native.WINDOWPLACEMENT Placement(IntPtr h)
+        {
+            var wp = new Native.WINDOWPLACEMENT(); wp.length = Marshal.SizeOf(wp);
+            if (!Native.GetWindowPlacement(h, ref wp)) throw new Exception("Cannot read host window placement");
+            return wp;
+        }
+        static void Save(IntPtr h, uint pid, Guid cycle, int kind)
+        {
+            var rect = Placement(h).rcNormalPosition;
+            uint key, flags; byte alpha;
+            int ex = Native.GetWindowLong(h, -20);
+            if (!Native.GetLayeredWindowAttributes(h, out key, out alpha, out flags) && kind == Card && (ex & 0x80000) != 0)
+                throw new Exception("Cannot safely save layered host window");
+            try {
+                Put(h, "left", rect.Left); Put(h, "top", rect.Top); Put(h, "right", rect.Right); Put(h, "bottom", rect.Bottom);
+                Put(h, "ex", ex); Put(h, "key", unchecked((int)key)); Put(h, "alpha", alpha); Put(h, "layerFlags", unchecked((int)flags));
+                Put(h, "pid", unchecked((int)pid)); Put(h, "kind", kind);
+                var bytes = cycle.ToByteArray();
+                for (int i = 0; i < 4; i++) Put(h, "cycle" + i, BitConverter.ToInt32(bytes, 4 * i));
+                Put(h, "owner", Self); // commit before touching visibility, placement or style
+                Active[h] = cycle;
+            } catch { Clear(h); throw; }
+        }
+        static void Place(IntPtr h, Native.WINDOWPLACEMENT wp, bool stayMinimized)
+        {
+            wp.flags = 0; // no async placement or restore-to-maximized
+            wp.showCmd = stayMinimized ? SW_SHOWMINNOACTIVE : SW_SHOWNOACTIVATE;
+            if (!Native.SetWindowPlacement(h, ref wp)) throw new Exception("Cannot set nonactivating host window placement");
+        }
+
+        // Private helper protocol, not an additional agent tool or generic window_cmd op.
+        public static object Layout(Dictionary<string, object> r, string action)
+        {
+            IntPtr h = new IntPtr(Convert.ToInt64(r["hwnd"])); uint pid = Convert.ToUInt32(r["pid"]);
+            Guid cycle = Guid.ParseExact(Args.Str(r, "cycle", ""), "D");
+            string mode = Args.Str(r, "mode", ""); int kind = mode == "card" ? Card : mode == "minimize" ? Minimized : 0;
+            if (cycle == Guid.Empty || kind == 0) throw new Exception("Invalid host layout");
+            return Locked<object>(delegate {
+                if (!SameProcess(h, pid)) throw new Exception("Host window no longer belongs to the original process");
+                if (action != "apply") {
+                    int owner = Field(h, "owner"); Guid active;
+                    if (!(owner == Self && Active.TryGetValue(h, out active) && active == cycle) && !(action == "restore" && OwnerExited(owner)))
+                        throw new Exception("Layout belongs to a different helper instance");
+                    RequireOwner(h, pid, cycle, kind, owner);
+                    if (action == "restore") Restore(h, pid, cycle, kind, owner, true);
+                    else if (kind == Card && CardLayer.Hwnd == h && Field(h, "restoring") == 0) CardLayer.SetOpacity(Args.Int(r, "opacity", 100));
+                    else throw new Exception("Card is no longer active");
+                    return true;
+                }
+                if (!Native.IsWindowVisible(h) || Native.IsIconic(h)) throw new Exception("Host is not shown");
+                if (Args.Bool(r, "reopened", false)) {
+                    RequireOwner(h, pid, cycle, Minimized, Self);
+                    if (kind != Card || Field(h, "restoring") != 0) throw new Exception("Invalid card transition");
+                    Clear(h); // user has already undone minimization; snapshot the reopened layout
+                }
+                if (Field(h, "owner") != 0 || Native.GetProp(h, "DSH.ComputerUse.Card.v1.owner") != IntPtr.Zero)
+                    throw new Exception("Host window already has a layout owner");
+                if (kind == Card && CardLayer.Hwnd != IntPtr.Zero) throw new Exception("A host card is already attached");
+                Save(h, pid, cycle, kind);
+                try {
+                    RequireOwner(h, pid, cycle, kind, Self);
+                    if (kind == Minimized) {
+                        Native.ShowWindow(h, SW_SHOWMINNOACTIVE);
+                        if (!Native.IsIconic(h) && Native.IsWindowVisible(h)) throw new Exception("Minimization not confirmed");
+                    } else {
+                        if (Native.IsZoomed(h)) Place(h, Placement(h), false);
+                        RequireOwner(h, pid, cycle, kind, Self);
+                        CardLayer.Attach(h, delegate { return SameProcess(h, pid) && Field(h, "owner") == Self && Field(h, "kind") == Card && Cycle(h) == cycle; });
+                        CardLayer.SetOpacity(Args.Int(r, "opacity", 100));
+                        int x = Args.Int(r, "x", 0), y = Args.Int(r, "y", 0), w = Args.Int(r, "width", 0), height = Args.Int(r, "height", 0);
+                        if (!Native.SetWindowPos(h, new IntPtr(-1), x, y, w, height, NOACTIVATE | NOOWNERZORDER)) throw new Exception("Cannot place host card");
+                        Native.RECT rc;
+                        if (!Native.GetWindowRect(h, out rc) || !Native.IsWindowVisible(h) || Native.IsIconic(h) || Native.IsZoomed(h)) throw new Exception("Host card not shown normally");
+                        // Respect Electron's minimum size; anchor the actual card bottom-right.
+                        if ((rc.Right != x + w || rc.Bottom != y + height) && !Native.SetWindowPos(h, new IntPtr(-1), x + w - (rc.Right - rc.Left), y + height - (rc.Bottom - rc.Top), 0, 0, 1 | NOACTIVATE | NOOWNERZORDER)) throw new Exception("Cannot anchor host card");
+                    }
+                    RequireOwner(h, pid, cycle, kind, Self);
+                } catch {
+                    Restore(h, pid, cycle, kind, Self); // unwind a known local partial change before replying
+                    throw;
+                }
+                return new { hwnd = h.ToInt64(), pid = (long)pid, cycle = cycle.ToString("D"), mode = mode };
+            });
+        }
+
+        static void Restore(IntPtr h, uint pid, Guid cycle, int kind, int owner, bool observeTray = false)
+        {
+            RequireOwner(h, pid, cycle, kind, owner);
+            if (Field(h, "restoring") != 0) throw new Exception("Interrupted host layout restoration: outcome unknown, not replayed");
+            Put(h, "restoring", 1);
+            bool stayMinimized = kind == Card && Native.IsIconic(h);
+            bool shown = Native.IsWindowVisible(h);
+            if (kind == Card) {
+                if (owner == Self && CardLayer.Hwnd == h) CardLayer.Detach();
+                int ex = Field(h, "ex"); uint flags = unchecked((uint)Field(h, "layerFlags"));
+                Native.SetWindowLong(h, -20, ex);
+                if ((ex & 0x80000) != 0 && flags != 0 && !Native.SetLayeredWindowAttributes(h, unchecked((uint)Field(h, "key")), (byte)Field(h, "alpha"), flags)) throw new Exception("Cannot restore host opacity");
+                if (!Native.SetWindowPos(h, new IntPtr((ex & 8) != 0 ? -1 : -2), 0, 0, 0, 0, 3 | NOACTIVATE | NOOWNERZORDER)) throw new Exception("Cannot restore host z-order");
+                if (((Native.GetWindowLong(h, -20) ^ ex) & 0x80008) != 0) throw new Exception("Restored host layered/topmost style not confirmed");
+                if ((ex & 0x80000) != 0 && flags != 0) {
+                    uint key, restoredFlags; byte alpha;
+                    if (!Native.GetLayeredWindowAttributes(h, out key, out alpha, out restoredFlags) || flags != restoredFlags
+                        || ((flags & 2) != 0 && alpha != (byte)Field(h, "alpha")) || ((flags & 1) != 0 && key != unchecked((uint)Field(h, "key"))))
+                        throw new Exception("Restored host opacity not confirmed");
+                }
+            }
+            // A reopened minimized window, or a card the person maximized, needs no placement change.
+            if (!shown || (kind == Card ? !Native.IsZoomed(h) : Native.IsIconic(h))) {
+                RequireOwner(h, pid, cycle, kind, owner);
+                var wp = Placement(h);
+                wp.rcNormalPosition = new Native.RECT { Left = Field(h, "left"), Top = Field(h, "top"), Right = Field(h, "right"), Bottom = Field(h, "bottom") };
+                Place(h, wp, stayMinimized);
+            }
+            if (kind == Card && observeTray) Thread.Sleep(1200); // bounded observation inside this transaction, not a queued restore
+            RequireOwner(h, pid, cycle, kind, owner);
+            if (!Native.IsWindowVisible(h) && !stayMinimized) {
+                // Placement may make Electron hide to tray. The original HWND still carries
+                // our complete receipt. Show it once without moving, reordering or activating.
+                if (!Native.SetWindowPos(h, IntPtr.Zero, 0, 0, 0, 0, 0x0047 | NOACTIVATE | NOOWNERZORDER)) throw new Exception("Cannot show restored host; check the taskbar/tray");
+                RequireOwner(h, pid, cycle, kind, owner);
+            }
+            if (!Native.IsWindowVisible(h) || (!stayMinimized && Native.IsIconic(h)))
+                throw new Exception("Host is still hidden or minimized after layout restoration; check the host in the taskbar/tray");
+            Clear(h);
         }
 
         public static void RecoverCards(bool own)
         {
-            int self = Process.GetCurrentProcess().Id;
-            Native.EnumWindowsProc cb = delegate(IntPtr hwnd, IntPtr data) {
-                int owner = Native.GetProp(hwnd, CardPrefix + "owner").ToInt32();
-                if (owner == 0) return true;
-                bool restore = own && owner == self;
-                if (!own && owner != self) {
-                    try { using (var p = Process.GetProcessById(owner)) restore = p.HasExited; }
-                    catch (ArgumentException) { restore = true; }
-                    catch (Exception) { return true; } // do not touch a live/inaccessible helper
-                }
-                if (restore) { try { Uncard(hwnd); } catch (Exception) { } }
-                return true;
-            };
-            Native.EnumWindows(cb, IntPtr.Zero); GC.KeepAlive(cb);
-        }
-
-        /// Shrink a window into an always-on-top card; Uncard restores it exactly.
-        public static object Card(IntPtr hwnd, int x, int y, int w, int h)
-        {
-            if (!Native.IsWindow(hwnd)) throw new Exception("window no longer exists");
-            SaveCard(hwnd);
-            CardLayer.Attach(hwnd);
-            // A minimized window restores to its previous state, which may be maximized: restore until normal.
-            for (int i = 0; i < 2 && (Native.IsIconic(hwnd) || Native.IsZoomed(hwnd)); i++) { Native.ShowWindow(hwnd, 9); Thread.Sleep(150); }
-            Native.SetWindowPos(hwnd, new IntPtr(-1), x, y, w, h, 0x0010 | 0x0040); // TOPMOST, NOACTIVATE | SHOWWINDOW
-            // Apps enforce a minimum size (Electron does): keep the card anchored bottom-right.
-            Native.RECT rc;
-            if (Native.GetWindowRect(hwnd, out rc) && (rc.Right - rc.Left != w || rc.Bottom - rc.Top != h))
-            {
-                int nx = x + w - (rc.Right - rc.Left), ny = y + h - (rc.Bottom - rc.Top);
-                Native.SetWindowPos(hwnd, new IntPtr(-1), nx, ny, 0, 0, 0x0001 | 0x0010); // NOSIZE | NOACTIVATE
-            }
-            return Describe(hwnd);
-        }
-
-        public static object Uncard(IntPtr hwnd)
-        {
-            if (CardLayer.Hwnd == hwnd) CardLayer.Detach();
-            if (!Native.IsWindow(hwnd)) return null;
-            if (Native.GetProp(hwnd, CardPrefix + "owner") != IntPtr.Zero)
-            {
-                int[] v = new int[CardFields.Length];
-                for (int i = 0; i < v.Length; i++) v[i] = Native.GetProp(hwnd, CardPrefix + CardFields[i]).ToInt32();
-                var wp = new Native.WINDOWPLACEMENT(); wp.length = Marshal.SizeOf(wp);
-                wp.flags = v[0]; wp.showCmd = v[1];
-                wp.ptMinPosition = new Native.POINT(v[2], v[3]); wp.ptMaxPosition = new Native.POINT(v[4], v[5]);
-                wp.rcNormalPosition = new Native.RECT { Left = v[6], Top = v[7], Right = v[8], Bottom = v[9] };
-                Native.SetWindowLong(hwnd, -20, v[10]);
-                if ((v[10] & 0x80000) != 0 && v[13] != 0) Native.SetLayeredWindowAttributes(hwnd, unchecked((uint)v[11]), (byte)v[12], unchecked((uint)v[13]));
-                if (!Native.SetWindowPos(hwnd, new IntPtr((v[10] & 8) != 0 ? -1 : -2), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)) throw new Exception("Cannot restore host window style");
-                // Restore the normal rectangle first, then the original show state (maximized etc.).
-                int show = wp.showCmd;
-                wp.showCmd = 1; // SW_SHOWNORMAL
-                if (!Native.SetWindowPlacement(hwnd, ref wp)) throw new Exception("Cannot restore host window placement");
-                if (show == 3) Native.ShowWindow(hwnd, 3);
-                else if (show == 2) Native.ShowWindow(hwnd, 6);
-                ClearCard(hwnd);
-            }
-            return Describe(hwnd);
+            if (own && Active.Count == 0) return;
+            Locked<object>(delegate {
+                Native.EnumWindowsProc cb = delegate(IntPtr h, IntPtr unused) {
+                    int owner = Field(h, "owner");
+                    if (owner == 0 || (own ? owner != Self : owner == Self)) return true;
+                    Guid active;
+                    if (own ? !Active.TryGetValue(h, out active) || active != Cycle(h) : !OwnerExited(owner)) return true;
+                    try { Restore(h, unchecked((uint)Field(h, "pid")), Cycle(h), Field(h, "kind"), owner); }
+                    catch (Exception ex) { Console.Error.WriteLine("Recover host layout " + h + ": " + ex.Message); }
+                    return true;
+                };
+                Native.EnumWindows(cb, IntPtr.Zero); GC.KeepAlive(cb);
+                return null;
+            });
         }
 
         public static object Command(IntPtr hwnd, string op)
