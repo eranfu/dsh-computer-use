@@ -159,12 +159,16 @@ export const Config: z<Config> = z.object({
     'zh-CN': { $description: '提示条名称：“<名称> 正在操控你的电脑”' },
     'en-US': { $description: 'Name in the pill: "<name> 正在操控你的电脑"' },
   }),
+  // [dsh-computer-use 2026-12-02 +08:00] The 0.13.0 schema supplied pet
+  // before the resolver could see an omitted mode or legacy minimize opt-in.
+  // Keep those inputs distinct; the shared resolver owns the default.
+  minimizeHostWindow: z.boolean().volatile().deprecated(),
   hostWindow: z.union([
     z.const('pet').i18n({ 'zh-CN': { $description: '最小化，改用右下角迷你进度卡片（思考与操作时间线）' }, 'en-US': { $description: 'Minimize it and show a mini progress card (reasoning and action timeline)' } }),
     z.const('card').i18n({ 'zh-CN': { $description: '缩成右下角置顶悬浮卡片' }, 'en-US': { $description: 'Shrink to an always-on-top card' } }),
     z.const('minimize').i18n({ 'zh-CN': { $description: '最小化' }, 'en-US': { $description: 'Minimize' } }),
     z.const('keep').i18n({ 'zh-CN': { $description: '保持不变' }, 'en-US': { $description: 'Leave it as is' } }),
-  ]).default('pet').volatile().i18n({
+  ]).volatile().i18n({
     'zh-CN': { $description: '操控期间 DeepSeek Harness 窗口怎么摆放（结束后自动恢复原尺寸和位置）' },
     'en-US': { $description: 'What to do with the DeepSeek Harness window while controlling (restored afterwards)' },
   }),
@@ -279,7 +283,7 @@ export const Config: z<Config> = z.object({
     z.const('agent').i18n({ 'zh-CN': { $description: 'AI 自己的浏览器（独立资料，屏幕外运行）' }, 'en-US': { $description: 'The agent browser (own profile, off screen)' } }),
     z.const('extension').i18n({ 'zh-CN': { $description: '你的浏览器（需安装扩展，后台标签页，带你的登录状态）' }, 'en-US': { $description: 'Your browser (extension; background tabs with your logins)' } }),
     z.const('off').i18n({ 'zh-CN': { $description: '关闭后台浏览器' }, 'en-US': { $description: 'Off' } }),
-  ]).default('auto').volatile().i18n({
+  ]).default('off').volatile().i18n({
     'zh-CN': { $description: '后台网页：AI 在后台标签页里浏览网页，不占用你的屏幕、鼠标和键盘' },
     'en-US': { $description: 'Background web pages: the agent browses in background tabs without your screen, mouse or keyboard' },
   }),
@@ -712,7 +716,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
     if (status === 'idle') {
       computer.endTurn(target.session.id)
-      overlay.forgetResume(agent)
+      overlay.forgetWorkTab(agent)
       overlay.clearControlStopped(agent)
       computer.lease.release(target.session.id)
     }
@@ -729,7 +733,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       restricted.delete(target)
       try { dispose() } catch { /* already disposed */ }
     }
-    overlay.forgetResume(agent)
+    overlay.forgetWorkTab(agent)
     overlay.clearControlStopped(agent)
     computer.lease.release(target.session.id)
     computer.uiDiff.clearSession(target.session.id)

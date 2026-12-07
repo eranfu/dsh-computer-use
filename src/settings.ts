@@ -28,7 +28,10 @@ export const DEFAULTS: Settings = {
   defaultSessionEnabled: false,
   overlay: true,
   overlayLabel: 'DeepSeek Harness',
-  hostWindow: 'pet',
+  // [dsh-computer-use 2026-12-03 -06:00] In upstream 1.0.4 the omitted setting
+  // requests minimize on first use. Share one fallback with the settings page;
+  // explicit modes and the legacy minimize opt-in still win in resolveConfig.
+  hostWindow: 'keep',
   petSize: 'bar',
   cardOpacity: 80,
   autoScreenshot: true,
@@ -51,7 +54,8 @@ export const DEFAULTS: Settings = {
   windowChangeGuard: true,
   handOff: true,
   workMode: 'efficient',
-  browserLane: 'auto',
+  // The team already has a selected Browser Bridge. A CU upgrade must not start a second browser provider.
+  browserLane: 'off',
   agentBrowser: 'auto',
   cdpEnabled: false,
   cdpPort: 0,

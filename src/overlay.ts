@@ -6,6 +6,7 @@
  * agent, and typing on the keyboard makes the agent wait. While controlling,
  * the DeepSeek Harness window can shrink into an always-on-top card.
  */
+import { randomUUID } from 'node:crypto'
 import { isHostWindow } from './access.js'
 import { isBrowser, isHarnessAddress, readBrowserTab } from './browser-host.js'
 import type { HelperLike } from './helper-client.js'
@@ -119,6 +120,9 @@ export interface OverlaySettings {
 }
 
 interface WindowRow { hwnd: number; pid: number; exe: string; title: string; minimized: boolean; maximized?: boolean; foreground?: boolean; x: number; y: number; width: number; height: number }
+type LayoutReceipt = Pick<WindowRow, 'hwnd' | 'pid'> & { cycle: string; mode: 'card' | 'minimize' }
+interface LayoutCycle { id: string; receipts: LayoutReceipt[]; cardAttempted: boolean }
+
 interface DisplayRow { x: number; y: number; width: number; height: number; workX: number; workY: number; workWidth: number; workHeight: number; primary: boolean; dpi: number }
 
 /**
@@ -170,10 +174,14 @@ export class OverlayController {
   private idleTimer: NodeJS.Timeout | undefined
   private unusedTimer: NodeJS.Timeout | undefined
   private otherTools = 0
-  private hostWindows: Array<{ hwnd: number; mode: 'card' | 'minimize'; maximized?: boolean | undefined }> = []
-  private returnTo: { window: WindowRow; web: boolean; tab?: string | undefined } | undefined
+  private layout: LayoutCycle | undefined
+  // Binding is used only to check identity, never to bring a window or tab forward.
+  private boundHost: Pick<WindowRow, 'hwnd' | 'pid'> | undefined
+  // A known shared window remains protected even if a reply leaves a non-DSH tab visible.
+  private readonly webHosts = new Map<number, { pid: number; hostTabs: Set<string> }>()
+  private workTab: { agent: CancellableAgent; hwnd: number; pid: number; tab: string } | undefined
+  private runId = 0
   private ending: Promise<void> | undefined
-  private workTab: string | undefined
   private starting: Promise<void> | undefined
   private helperLost = false
   private reattaching: Promise<void> | undefined
@@ -190,7 +198,6 @@ export class OverlayController {
   private steps: string[] = []
   /** Steps this run in all (the list keeps only the last few). */
   private stepTotal = 0
-  private resume: { agent: CancellableAgent; host: WindowRow; target: WindowRow; tab?: string | undefined } | undefined
   private pushTimer: NodeJS.Timeout | undefined
   /** Pending hand-back to DSH while a reply streams (see REPLY_HANDOFF_MS). */
   private replyTimer: NodeJS.Timeout | undefined
@@ -245,7 +252,8 @@ export class OverlayController {
       if (event.event === 'stop') this.stopControl(event.reason ?? 'user')
       else if (event.event === 'skip_wait') this.skipActiveWaits()
       else if (event.event === 'pause') this.paused = true
-      else if (event.event === 'open_host') void this.openHost()
+      // Explicit menu action: release this run's owned layout, not an automatic focus handoff.
+      else if (event.event === 'open_host') void this.end(this.agent, true)
       else if (event.event === 'resume') this.paused = false
       else if (event.event === 'user_input') { this.lastUserInput = Date.now(); this.lastUserKey = event.reason ?? '' }
       else if (event.event === 'user_action' && event.data) {
@@ -557,16 +565,16 @@ export class OverlayController {
   }
 
   /** Called before every action: shows the overlay once and updates its status line. */
-  async begin(agent: CancellableAgent | undefined, status: string): Promise<void> {
-    if (agent && this.stoppedAgents.has(agent)) {
-      throw new Error(CONTROL_STOPPED_MESSAGE)
+  async begin(agent: CancellableAgent | undefined, status: string): Promise<number> {
+    for (;;) {
+      if (agent && this.stoppedAgents.has(agent)) throw new Error(CONTROL_STOPPED_MESSAGE)
+      if (this.ending || this.starting || this.reattaching) { await (this.ending ?? this.starting ?? this.reattaching); continue }
+      if (this.layout && this.visible && this.agent !== agent) { await this.end(this.agent, true); continue }
+      break
     }
-    await this.ending
-    await this.starting
-    await this.reattaching
-    if (agent && this.stoppedAgents.has(agent)) {
-      throw new Error(CONTROL_STOPPED_MESSAGE)
-    }
+    if (!this.visible || this.agent !== agent) this.runId++
+    const run = this.runId
+    if (this.workTab && this.workTab.agent !== agent) this.workTab = undefined
     if (agent) this.agent = agent
     this.cancelReplyHandoff()
     if (!this.controlAbort || this.controlAbort.signal.aborted) {
@@ -583,18 +591,24 @@ export class OverlayController {
       this.userActions = []
       this.starting = this.start(agent, status, settings)
       try { await this.starting } finally { this.starting = undefined }
-      return
+      return run
     }
     if (this.helperLost) {
       await this.reattachOverlay(status)
     }
-    if (settings.hostWindow === 'pet' && !this.hostWindows.some(win => win.mode === 'card')) await this.cardIfShown()
-    if (this.hostWindows.some(win => win.mode === 'card') && settings.cardOpacity !== this.cardOpacity) {
-      this.cardOpacity = settings.cardOpacity
-      await this.helper.call('card_opacity', { opacity: settings.cardOpacity }).catch(() => {})
+    const cycle = this.layout
+    if (cycle && settings.hostWindow !== 'keep') {
+      this.starting = this.updateLayout(cycle, settings)
+      try { await this.starting } finally { this.starting = undefined }
     }
     void this.helper.call('overlay_phase', { phase: 'tool' }).catch(() => {})
     await this.status(status)
+    return run
+  }
+
+  /** A delayed browser operation may not register a work tab for another owner or run. */
+  isCurrentRun(run: number, agent: CancellableAgent | undefined): boolean {
+    return this.visible && !this.paused && !this.stopping && this.runId === run && this.agent === agent
   }
 
   private async showOverlay(status: string, settings: OverlaySettings): Promise<boolean> {
@@ -656,21 +670,19 @@ export class OverlayController {
 
   private async start(agent: CancellableAgent | undefined, status: string, settings: OverlaySettings): Promise<void> {
     await this.rememberHost(settings.harnessUrl).catch(error => this.log(`remember host: ${String(error)}`))
-    const resume = this.resume
-    this.resume = undefined
-    const host = this.returnTo?.window
-    const foreground = resume && await this.helper.call<WindowRow | null>('foreground').catch(() => null)
     await this.onStart?.().catch(error => this.log(`overlay start: ${String(error)}`))
-    await this.shrinkHost(settings.hostWindow)
-    if (resume && resume.agent === agent && host?.hwnd === resume.host.hwnd && host.pid === resume.host.pid
-      && foreground?.hwnd === host.hwnd && foreground.pid === host.pid) {
-      const { hwnd, pid } = resume.target
-      const focused = await this.helper.call<{ focused?: boolean }>('focus', { hwnd, pid }, 3000).catch(() => undefined)
-      if (focused?.focused && resume.tab) {
-        const selected = await this.helper.call<{ selected?: boolean }>('browser_tab', { hwnd, pid, select: resume.tab }, 2500).catch(() => undefined)
-        if (selected?.selected) this.rememberWorkTab(resume.target, resume.tab)
-      }
+    if (!this.visible || this.stopping) return
+    if (settings.hostWindow !== 'keep') {
+      this.layout = { id: randomUUID(), receipts: [], cardAttempted: false }
+      const cycle = this.layout
+      try {
+        // A previous host may have died with the helper, before HelperClient could
+        // ask for orphan cleanup. Only an explicit opt-in may initiate that sweep.
+        await this.helper.call('window_recover')
+        if (this.layout === cycle) await this.shrinkHost(cycle, settings.hostWindow)
+      } catch (error) { this.log(`recover host layout: ${String(error)}`) }
     }
+    if (!this.visible || this.stopping) return
     const pet = settings.hostWindow === 'pet'
     if (settings.overlay || pet) {
       if (this.streamAgent !== agent) this.thinking = ''
@@ -792,7 +804,6 @@ export class OverlayController {
 
   /** Agent finished (idle), was cancelled, or the plugin is stopping. */
   async end(agent?: CancellableAgent, replying = false): Promise<void> {
-    if (this.starting) await this.starting
     if (agent !== undefined && this.agent !== undefined && agent !== this.agent) return
     if (this.idleTimer) clearTimeout(this.idleTimer)
     this.idleTimer = undefined
@@ -814,81 +825,82 @@ export class OverlayController {
       this.waitSkippers.clear()
       void this.helper.call('overlay_waiting', { waiting: false }).catch(() => {})
     }
+    if (!replying && (agent === undefined || this.workTab?.agent === agent)) this.workTab = undefined
     if (!this.visible) return this.ending
     this.visible = false
-    if (this.reattaching) await this.reattaching
+    const cycle = this.layout
+    this.layout = undefined
     if (this.pushTimer) { clearTimeout(this.pushTimer); this.pushTimer = undefined }
     // The progress card says "done" for a moment; a stop by the user hides at once.
     this.ending = (async () => {
+      if (this.reattaching) await this.reattaching
+      if (this.starting) await this.starting
+      this.boundHost = undefined
       await this.onRelease?.().catch(error => this.log(`release input: ${String(error)}`))
-      if (replying && agent && this.returnTo) {
-        const host = this.returnTo.window
-        const target = await this.helper.call<WindowRow | null>('foreground').catch(() => null)
-        if (target?.hwnd && (target.hwnd !== host.hwnd || this.workTab))
-          this.resume = { agent, host, target, tab: target.hwnd === host.hwnd ? this.workTab : undefined }
-      }
       if (!replying && this.settings().hostWindow === 'pet' && !this.stopping) await this.helper.call('pet_finish', { holdMs: FINISH_HOLD_MS }).catch(() => {})
       else await this.helper.call('overlay_hide').catch(() => {})
-      await this.restoreHost()
-      await this.focusRememberedHost().catch(error => this.log(`restore focus: ${String(error)}`))
+      if (cycle) await this.restoreHost(cycle)
     })()
     try { await this.ending } finally { this.ending = undefined }
   }
 
   isRememberedWebWindow(win: { hwnd: number; pid: number }): boolean {
-    const target = this.returnTo
-    return target?.web === true && target.window.hwnd === win.hwnd && target.window.pid === win.pid
+    return this.webHosts.get(win.hwnd)?.pid === win.pid
   }
 
-  forgetResume(agent: unknown): void {
-    const clear = () => { if (this.resume?.agent === agent) this.resume = undefined }
-    if (this.ending) void this.ending.then(clear, clear)
-    else clear()
+  forgetWorkTab(agent: unknown): void {
+    if (this.agent === agent) this.runId++
+    if (this.workTab?.agent === agent) this.workTab = undefined
   }
 
-  rememberWorkTab(win: { hwnd: number; pid: number }, tab: string): void {
-    if (this.isRememberedWebWindow(win)) this.workTab = tab
+  rememberWorkTab(agent: CancellableAgent | undefined, win: WindowRow, tab: string): void {
+    if (agent && agent === this.agent && this.boundHost?.hwnd === win.hwnd && this.boundHost.pid === win.pid && this.isRememberedWebWindow(win))
+      this.workTab = { agent, hwnd: win.hwnd, pid: win.pid, tab }
   }
 
-  rememberWebHost(win: WindowRow, tab: string): void {
-    if (!this.returnTo) this.returnTo = { window: win, web: true, tab }
+  rememberWebHost(win: WindowRow, tab?: string): boolean {
+    // Remember the restriction even if the window is not the host of this run.
+    let known = this.webHosts.get(win.hwnd)
+    if (!known || known.pid !== win.pid) {
+      known = { pid: win.pid, hostTabs: new Set() }
+      this.webHosts.set(win.hwnd, known)
+    }
+    if (tab) known.hostTabs.add(tab)
+    this.boundHost ??= win
+    return this.boundHost.hwnd === win.hwnd && this.boundHost.pid === win.pid
   }
 
-  isWorkTab(tab: string): boolean {
-    return this.workTab === tab && this.returnTo?.tab !== tab
+  isWorkTab(agent: CancellableAgent | undefined, win: WindowRow, tab: string): boolean {
+    const work = this.workTab, known = this.webHosts.get(win.hwnd)
+    return !!work && work.agent === agent && agent === this.agent && work.hwnd === win.hwnd && work.pid === win.pid
+      && this.boundHost?.hwnd === win.hwnd && this.boundHost.pid === win.pid
+      && work.tab === tab && known?.pid === win.pid && !known.hostTabs.has(tab)
   }
 
   private async rememberHost(harnessUrl: string | undefined): Promise<void> {
     const foreground = await this.helper.call<WindowRow | null>('foreground')
     if (foreground?.hwnd && isHostWindow(foreground)) {
-      this.returnTo = { window: foreground, web: false }
+      this.boundHost = foreground
       return
     }
     if (foreground?.hwnd && harnessUrl && isBrowser(foreground)) {
       const state = await readBrowserTab(this.helper, foreground)
       if (isHarnessAddress(state?.url, harnessUrl)) {
-        this.returnTo = { window: foreground, web: true, tab: state?.tab }
+        this.rememberWebHost(foreground, state?.tab)
+        return
+      }
+      if (this.isRememberedWebWindow(foreground)) {
+        this.boundHost = foreground
         return
       }
     }
     const rows = await this.helper.call<WindowRow[]>('windows')
     const desktop = rows.filter(win => isHostWindow(win) && !win.minimized).sort((a, b) => b.width * b.height - a.width * a.height)[0]
-    if (desktop) this.returnTo = { window: desktop, web: false }
-  }
-
-  private async focusRememberedHost(): Promise<void> {
-    const target = this.returnTo
-    this.returnTo = undefined
-    this.workTab = undefined
-    if (!target) return
-    const { hwnd, pid } = target.window
-    const result = await this.helper.call<{ focused?: boolean }>('focus', { hwnd, pid }, 3000)
-    if (result?.focused && target.web && target.tab)
-      await this.helper.call('browser_tab', { hwnd, pid, select: target.tab }, 2500)
+    if (desktop) this.boundHost = desktop
   }
 
   /**
-   * Stop computer control and hand focus back to DeepSeek Harness without
+   * Stop computer control without changing foreground focus or
    * cancelling the whole conversation turn. Any in-flight wait exits at once
    * and subsequent desktop tool calls in this turn are refused cleanly until
    * the agent finishes its turn (goes idle).
@@ -923,77 +935,64 @@ export class OverlayController {
     this.idleTimer.unref()
   }
 
-  /** Card: shrink the DSH window to an always-on-top corner card; minimize: get it out of the way. */
-  private async shrinkHost(mode: HostWindowMode): Promise<void> {
-    if (mode === 'keep') return
+  private async updateLayout(cycle: LayoutCycle, settings: OverlaySettings): Promise<void> {
+    if (settings.hostWindow === 'pet' && !cycle.cardAttempted) await this.shrinkHost(cycle, 'card', true)
+    const card = cycle.receipts.find(win => win.mode === 'card')
+    if (card && this.layout === cycle && settings.cardOpacity !== this.cardOpacity) {
+      this.cardOpacity = settings.cardOpacity
+      await this.helper.call('card_opacity', { ...card, opacity: this.cardOpacity }).catch(error => this.log(`card opacity: ${String(error)}`))
+    }
+  }
+
+  private async shrinkHost(cycle: LayoutCycle, mode: Exclude<HostWindowMode, 'keep'>, reopened = false): Promise<void> {
     try {
-      const rows = (await this.helper.call<WindowRow[]>('windows')).filter(row => isHostWindow(row) && !row.minimized)
-      if (rows.length === 0) return
-      if (mode === 'minimize' || mode === 'pet') {
-        for (const row of rows) await this.helper.call('window_cmd', { hwnd: row.hwnd, op: 'minimize' })
-        this.hostWindows = rows.map(row => ({ hwnd: row.hwnd, mode: 'minimize' as const, maximized: row.maximized }))
+      let rows = (await this.helper.call<WindowRow[]>('windows')).filter(row => isHostWindow(row) && !row.minimized
+        && Number.isSafeInteger(row.hwnd) && row.hwnd > 0 && Number.isSafeInteger(row.pid) && row.pid > 0)
+      // A pet may turn a reopened window into a card only after this cycle's confirmed minimization.
+      if (reopened) rows = rows.filter(row => cycle.receipts.some(r => r.hwnd === row.hwnd && r.pid === row.pid && r.mode === 'minimize'))
+      if (!rows.length || this.layout !== cycle || this.paused || this.stopping) return
+      if (mode !== 'card') {
+        for (const row of rows) {
+          if (this.layout !== cycle || this.paused || this.stopping) break
+          await this.changeLayout(cycle, row, 'minimize', {})
+        }
         return
       }
-      // The window the user is looking at (foreground), else the largest one.
-      const main = rows.find(row => row.foreground) ?? rows.reduce((a, b) => (a.width * a.height >= b.width * b.height ? a : b))
+      const main = rows.find(row => row.foreground) ?? rows.reduce((a, b) => a.width * a.height >= b.width * b.height ? a : b)
       const displays = await this.helper.call<DisplayRow[]>('displays')
-      const cx = main.x + main.width / 2
-      const cy = main.y + main.height / 2
+      const cx = main.x + main.width / 2, cy = main.y + main.height / 2
       const display = displays.find(d => cx >= d.x && cx < d.x + d.width && cy >= d.y && cy < d.y + d.height) ?? displays.find(d => d.primary) ?? displays[0]
-      if (!display) return
+      if (!display || this.layout !== cycle || this.paused || this.stopping) return
+      cycle.cardAttempted = true // A missing reply is not permission to recard.
       this.cardOpacity = this.settings().cardOpacity
-      await this.helper.call('window_card', { hwnd: main.hwnd, opacity: this.cardOpacity, ...cardRect(display) })
-      this.hostWindows = [{ hwnd: main.hwnd, mode: 'card' }]
+      await this.changeLayout(cycle, main, 'card', { reopened, opacity: this.cardOpacity, ...cardRect(display) })
     } catch (error) {
       this.log(`host window ${mode}: ${String(error)}`)
     }
   }
 
-  /**
-   * Pet mode minimizes DeepSeek Harness; if the user opens it again while the
-   * agent works, it floats as the see-through card instead of covering the
-   * screen (the agent neither sees nor clicks it).
-   */
-  private async cardIfShown(): Promise<void> {
-    try {
-      const shown = (await this.helper.call<WindowRow[]>('windows')).filter(row => isHostWindow(row) && !row.minimized)
-      if (shown.length === 0) return
-      const before = this.hostWindows
-      await this.shrinkHost('card')
-      // Restore the other minimized windows too when control ends.
-      this.hostWindows = [...this.hostWindows, ...before.filter(win => !this.hostWindows.some(card => card.hwnd === win.hwnd))]
-    } catch (error) {
-      this.log(`host window card: ${String(error)}`)
+  private async changeLayout(cycle: LayoutCycle, { hwnd, pid }: WindowRow, mode: LayoutReceipt['mode'], placement: Record<string, unknown>): Promise<void> {
+    const expected = { hwnd, pid, cycle: cycle.id, mode }
+    // Do not route minimization as a card: NativeHelper uses window_card to decide
+    // whether subsequent screenshots and input must leave the koffi backend.
+    const ack = mode === 'card'
+      ? await this.helper.call<LayoutReceipt | null>('window_card', { ...expected, ...placement })
+      : await this.helper.call<LayoutReceipt | null>('window_cmd', { ...expected, op: 'minimize' })
+    if (ack?.hwnd !== hwnd || ack.pid !== pid || ack.cycle !== cycle.id || ack.mode !== mode) {
+      throw new Error(`no confirmed ${mode} for HWND ${hwnd}, PID ${pid}`)
     }
+    cycle.receipts = cycle.receipts.filter(r => r.hwnd !== hwnd || r.pid !== pid)
+    cycle.receipts.push(expected)
   }
 
-  /** The card's menu asked for DeepSeek Harness: bring it back as the see-through corner card. */
-  private async openHost(): Promise<void> {
-    if (!this.visible) return
-    try {
-      for (const win of this.hostWindows.filter(win => win.mode === 'minimize'))
-        await this.helper.call('window_cmd', { hwnd: win.hwnd, op: 'restore' })
-      await this.cardIfShown()
-    } catch (error) {
-      this.log(`open host: ${String(error)}`)
-    }
-  }
-
-  private async restoreHost(): Promise<void> {
-    const windows = this.hostWindows
-    this.hostWindows = []
-    for (const win of windows) {
-      if (win.mode === 'card') {
-        await this.helper.call('window_uncard', { hwnd: win.hwnd }).catch(() => {})
-        // DeepSeek Harness has been seen hiding itself to the tray right after
-        // the card is restored: bring it back if that happens.
-        setTimeout(() => {
-          void this.helper.call<WindowRow[]>('windows')
-            .then(rows => rows.some(row => row.hwnd === win.hwnd) ? undefined : this.helper.call('window_cmd', { hwnd: win.hwnd, op: 'restore' }))
-            .catch(() => {})
-        }, 1200).unref()
+  private async restoreHost(cycle: LayoutCycle): Promise<void> {
+    // Never rediscover, focus, maximize, or retry by a bare HWND after exit.
+    for (const receipt of cycle.receipts) {
+      try {
+        if (await this.helper.call('window_uncard', { ...receipt }) !== true) throw new Error('restoration not confirmed')
+      } catch (error) {
+        this.log(`restore ${receipt.mode} HWND ${receipt.hwnd}, PID ${receipt.pid}: ${String(error)}`)
       }
-      else await this.helper.call('window_cmd', { hwnd: win.hwnd, op: win.maximized ? 'maximize' : 'restore' }).catch(() => {})
     }
   }
 }

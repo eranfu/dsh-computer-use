@@ -10,13 +10,7 @@
 
 ## 安装
 
-**桌面版**打开 **插件 → 添加插件**，输入 `@copylee/dsh-computer-use`，安装后启用。**Web profile** 可用以下命令安装。
-
-```sh
-dsh plugin --profile web add @copylee/dsh-computer-use@latest
-```
-
-如果同时启用了其他电脑操控插件或 skill，先停用重叠的工具，避免模型收到多套操作规则。
+此 Fork 从固定提交构建，不覆盖原厂 npm 包。默认窗口布局和平台验证范围见[窗口行为说明](windows-layout-qualification.md)。
 
 ## 第一次使用
 
@@ -28,8 +22,8 @@ dsh plugin --profile web add @copylee/dsh-computer-use@latest
 | --- | --- |
 | 工具提示未获授权 | 在会话中批准目标应用。检查它是否在禁用列表中。 |
 | 模型说看不到按钮或输入框 | 将目标窗口置于前台，再读取控件。画布、游戏和部分自绘应用可能只适合截图定位。 |
-| Web GUI 无法恢复焦点 | 从 Web GUI 活动标签发起任务。如果走反代或自定义域名，请设置 [`harnessUrl`](settings.md#web-gui-地址)。恢复标签依赖浏览器提供的 UI Automation 信息。 |
+| 结束时没有切回 Web GUI | 这是预期行为。退出不切换焦点或标签；需要回到对话时，显式选择目标窗口或标签。 |
 | 希望沿用当前 Chrome | 可以说“用当前打开的 Chrome，在同一窗口的新标签打开这个网址”。窗口和活动标签必须能通过 UI Automation 核验。 |
 | 默认浏览器无法显式新开窗口 | 当没有可复用窗口时，使用 Chrome、Edge、Brave、Vivaldi、Chromium 或 Firefox 等支持独立窗口启动参数的默认浏览器。 |
-| 截图或输入异常 | 关闭 **进程内截图与输入**，让辅助程序接管。开启 Smart App Control 时，辅助程序可在系统 PowerShell 中加载。 |
+| 辅助程序启动被 Windows 拒绝 | 保留原始错误并停止。不切换执行路径，也不更改系统执行策略。 |
 | 管理员窗口、UAC 或锁屏无法操作 | 由用户直接处理。系统限制普通权限进程对这些窗口的操作。 |

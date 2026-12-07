@@ -4,17 +4,19 @@ import { helperSourceFiles, helperSourcePath } from '../src/helper-client.js'
 import { name } from '../src/index.js'
 import { DEFAULTS, resolveConfig } from '../src/settings.js'
 
-const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { name: string; files: string[]; publishConfig?: { access?: string } }
+const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { name: string; files: string[]; private?: boolean; publishConfig?: { access?: string } }
 
 describe('packaging', () => {
-  it('publishes publicly under the plugin name', () => {
+  it('preserves the provider name but cannot publish the team candidate to npm', () => {
     expect(pkg.name).toBe(name)
-    expect(pkg.publishConfig?.access).toBe('public')
+    expect(pkg.private).toBe(true)
+    expect(pkg.publishConfig?.access).not.toBe('public')
+    expect(existsSync(new URL('../.github/workflows/publish.yml', import.meta.url))).toBe(false)
     expect(readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8')).toContain(pkg.name)
   })
   it('ships the modular helper sources that the runtime compiles', () => {
     expect(pkg.files).toContain('helper/*.cs')
-    expect(pkg.files).toContain('helper/host.ps1')
+    expect(pkg.files).not.toContain('helper/host.ps1')
     expect(pkg.files).toContain('lib/native-worker.js')
     expect(pkg.files).toContain('helper/deepseek-white.png')
     expect(pkg.files).toContain('extension/**/*')
@@ -50,7 +52,7 @@ describe('settings', () => {
     const s = resolveConfig({ settleMs: 99_999, accessMode: 'nope', hostWindow: 'float' })
     expect(s.settleMs).toBe(5000)
     expect(s.accessMode).toBe('per-app')
-    expect(s.hostWindow).toBe('pet')
+    expect(s.hostWindow).toBe('keep')
   })
   it('maps the old minimizeHostWindow switch to hostWindow', () => {
     expect(resolveConfig({ minimizeHostWindow: true }).hostWindow).toBe('minimize')

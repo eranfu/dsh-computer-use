@@ -405,7 +405,7 @@ export function createTools(host: ToolHost): ToolDefinition[] {
           computer.access.grant(call.session, [appName])
         }
       }
-      await computer.overlay.begin(call.agent, `打开 ${name}`)
+      const run = await computer.overlay.begin(call.agent, `打开 ${name}`)
       await computer.overlay.yieldToUser(call.signal, false)
       const before = await computer.foreground()
       const quiet = computer.isQuiet(call.session)
@@ -414,17 +414,16 @@ export function createTools(host: ToolHost): ToolDefinition[] {
         if (tab?.tab && typeof tab.url === 'string') {
           const denial = computer.access.denial(call.session, before, call.autoApprove ? 'allow-all' : settings.accessMode, settings.blockedApps, 'open a new tab in')
           if (denial) throw new Error(denial)
-          if (settings.harnessUrl && isHarnessAddress(tab.url, settings.harnessUrl)) {
-            computer.overlay.rememberWebHost(before, tab.tab)
-            if (!computer.overlay.isRememberedWebWindow(before))
-              throw new Error('The current browser shows another DeepSeek Harness session. Switch to the intended browser window before opening the URL.')
-          }
-          if (call.signal.aborted) throw new Error('Cancelled.')
+          if (call.signal.aborted || !computer.overlay.isCurrentRun(run, call.agent)) throw new Error('Computer control changed or was cancelled before opening the tab.')
+          if (settings.harnessUrl && isHarnessAddress(tab.url, settings.harnessUrl) && !computer.overlay.rememberWebHost(before, tab.tab))
+            throw new Error('The current browser shows another DeepSeek Harness session. Switch to the intended browser window before opening the URL.')
           const opened = await computer.helper.call<{ tab: string }>('browser_open_tab', {
             hwnd: before.hwnd, pid: before.pid, tab: tab.tab, url: name,
           }, 12_000)
           if (!opened?.tab || opened.tab === tab.tab) throw new Error('The browser did not confirm a separate work tab.')
-          computer.overlay.rememberWorkTab(before, opened.tab)
+          if (call.signal.aborted || !computer.overlay.isCurrentRun(run, call.agent))
+            throw new Error('The browser opened a tab, but computer control changed or was cancelled. It was not registered for control; do not repeat the open.')
+          computer.overlay.rememberWorkTab(call.agent, before, opened.tab)
           if (settings.accessMode === 'per-app' && call.autoApprove) computer.access.grant(call.session, [before.exe])
           return `Opened ${name} in a new tab of the current ${before.exe} window. ${await computer.describeForeground()}${skillNote(call.session, name, before)}`
         }
@@ -598,7 +597,7 @@ export function createTools(host: ToolHost): ToolDefinition[] {
     name: 'windows',
     description: 'List top-level windows (with process .exe names), or focus / minimize / maximize / restore / close one. Use it to find the right window instead of guessing from titles; the "DeepSeek Harness.exe" window is your own chat UI.',
     parameters: {
-      action: { type: 'string', enum: ['list', 'focus', 'minimize', 'maximize', 'restore', 'close', 'tidy'], required: true, description: 'tidy: when the task is done, minimize again every window that was minimized or in the system tray before you started, and list the windows you opened.' },
+      action: { type: 'string', enum: ['list', 'focus', 'minimize', 'maximize', 'restore', 'close', 'tidy'], required: true, description: 'tidy: bulk re-minimization. Use only when the user explicitly requests it, not as automatic cleanup.' },
       hwnd: { type: 'integer', description: 'Window handle from list.' },
       name: { type: 'string', description: 'Alternative to hwnd: exe or title fragment.' },
     },

@@ -886,10 +886,10 @@ export class Computer {
           const ownerShared = this.overlay.isRememberedWebWindow(owner)
           const ownerTab = await readBrowserTab(this.helper, owner, ownerShared)
           if (typeof ownerTab?.url === 'string' && ownerTab.tab && !isHarnessAddress(ownerTab.url, s.harnessUrl)
-            && (!ownerShared || this.overlay.isWorkTab(ownerTab.tab))) return undefined
+            && (!ownerShared || this.overlay.isWorkTab(call.agent, owner, ownerTab.tab))) return undefined
         }
       }
-      if (isHarnessAddress(tab?.url, s.harnessUrl) || (shared && (!tab?.tab || !this.overlay.isWorkTab(tab.tab))))
+      if (isHarnessAddress(tab?.url, s.harnessUrl) || (shared && (!tab?.tab || !this.overlay.isWorkTab(call.agent, win, tab.tab))))
         throw new Error('The DeepSeek Harness Web tab is protected. Use open_application with the target URL to open a work tab in the current browser.')
       if (typeof tab?.url !== 'string' || !tab.tab)
         throw new Error('Could not verify the active browser tab. Use open_application with the target URL or switch to a browser window with a visible address bar.')

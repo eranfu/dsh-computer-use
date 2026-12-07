@@ -102,29 +102,6 @@ export async function ensureHelperExe(sources: string | readonly string[] = help
   }
 }
 
-/**
- * Set once the unsigned exe has been refused: Smart App Control blocks it with
- * ERROR_ACCESS_DISABLED_BY_POLICY, which libuv reports as UNKNOWN. From then on
- * the same assembly runs inside the signed powershell.exe (helper/host.ps1).
- */
-let hostedHelper = false
-
-const POLICY_CODES = new Set(['UNKNOWN', 'EACCES', 'EPERM'])
-
-function isPolicyBlock(error: unknown): boolean {
-  return POLICY_CODES.has(String((error as NodeJS.ErrnoException | undefined)?.code)) && (error as NodeJS.ErrnoException).syscall?.startsWith('spawn') === true
-}
-
-function powershellPath(): string {
-  const windir = process.env.SystemRoot ?? process.env.windir ?? 'C:\\Windows'
-  return join(windir, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
-}
-
-/** For the smoke script: run the helper inside powershell.exe from the start. */
-export function useHostedHelper(on = true): void {
-  hostedHelper = on
-}
-
 interface Pending { resolve(value: unknown): void; reject(error: Error): void; timer: NodeJS.Timeout; child: ChildProcessWithoutNullStreams }
 
 let lagProbe: NodeJS.Timeout | undefined
@@ -135,7 +112,6 @@ export class HelperClient implements HelperLike {
   private readonly pending = new Map<number, Pending>()
   private readonly listeners = new Set<(event: HelperEvent) => void>()
   private readonly cardChildren = new WeakSet<ChildProcessWithoutNullStreams>()
-  private readonly overlayChildren = new WeakSet<ChildProcessWithoutNullStreams>()
   private nextId = 0
   private disposed = false
   /** The helper's last "still running" report: which command, and where it was. */
@@ -179,10 +155,10 @@ export class HelperClient implements HelperLike {
         this.kill()
       }, timeoutMs)
       this.pending.set(id, { resolve: resolve as (value: unknown) => void, reject, timer, child })
-      // Also recover card state and system cursor if the helper dies abnormally while active.
-      if (cmd === 'window_card') this.cardChildren.add(child)
-      else if (cmd === 'overlay_show') this.overlayChildren.add(child)
-      else if (cmd === 'overlay_hide') this.overlayChildren.delete(child)
+      // A tracked layout may take effect before the helper can reply. Mark the
+      // original child before writing, including pet/minimize's receipt-bearing
+      // minimize request. A generic user-requested minimize has no layout cycle.
+      if (cmd === 'window_card' || (cmd === 'window_cmd' && args.op === 'minimize' && args.mode === 'minimize' && typeof args.cycle === 'string' && args.cycle.length > 0)) this.cardChildren.add(child)
       child.stdin.write(`${JSON.stringify({ ...args, id, cmd })}\n`)
     })
   }
@@ -212,28 +188,10 @@ export class HelperClient implements HelperLike {
   }
 
   private async start(): Promise<ChildProcessWithoutNullStreams> {
-    const exe = await ensureHelperExe()
-    if (!hostedHelper) {
-      try {
-        return await this.launch(exe, [])
-      } catch (error) {
-        if (!isPolicyBlock(error)) throw error
-        this.log(`starting cu-helper.exe was refused (${(error as NodeJS.ErrnoException).code ?? 'unknown'}); running it inside powershell.exe instead`)
-        hostedHelper = true
-      }
-    }
-    try {
-      return await this.launch(powershellPath(), [
-        '-NoProfile', '-NonInteractive', '-STA', '-ExecutionPolicy', 'Bypass', '-File', helperAssetPath('host.ps1'), exe,
-      ])
-    } catch (error) {
-      throw new Error(
-        `The computer-use helper could not be started (${error instanceof Error ? error.message : String(error)}). `
-        + 'Windows refused to run the helper this plugin compiles (cu-helper.exe), and running it inside powershell.exe failed too. '
-        + 'Smart App Control or another application control policy is the usual cause: '
-        + 'see Event Viewer > Applications and Services Logs > Microsoft > Windows > CodeIntegrity > Operational.',
-      )
-    }
+    // [dsh-computer-use 2026-12-02 +08:00] Stock 0.13.0 switched launchers on a
+    // policy refusal. Preserve the OS error and make one direct launch only;
+    // refusal coverage uses a fake launch, not a Windows security setting.
+    return this.launch(await ensureHelperExe(), [])
   }
 
   private async launch(command: string, args: string[]): Promise<ChildProcessWithoutNullStreams> {
@@ -268,7 +226,6 @@ export class HelperClient implements HelperLike {
         entry.reject(new Error(`computer-use helper exited (code ${String(code)})`))
         this.pending.delete(id)
       }
-      const hadOverlay = this.overlayChildren.delete(child)
       const hadCard = this.cardChildren.delete(child)
       if (!this.disposed) {
         const reason = code === null ? 'killed' : String(code)
@@ -276,9 +233,9 @@ export class HelperClient implements HelperLike {
           try { listener({ event: 'helper_exit', reason }) } catch { /* listener bug */ }
         }
       }
-      // Starting a replacement restores orphaned HWND snapshots before ready.
+      // Startup is passive: request recovery only after a layout-owning child exits.
       // No retry loop: a helper that fails at startup has no cardChildren entry.
-      if ((hadCard || hadOverlay) && (!this.disposed || code !== 0)) {
+      if (hadCard && (!this.disposed || code !== 0)) {
         const recovery = this.disposed ? new HelperClient(this.log) : this
         void recovery.call('window_recover')
           .catch(error => { if (!recovery.disposed) this.log(`recover host window: ${String(error)}`) })

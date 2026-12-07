@@ -105,7 +105,10 @@ namespace DshComputerUse
             if (!elevated)
             {
                 Apps.Warm();
-                Windows.RecoverCards(false);
+                // [dsh-computer-use 2026-12-07 -06:00] Starting a helper (including for keep
+                // mode) is not a layout request: upstream swept orphaned cards here, which
+                // restored/re-showed host windows nobody asked to change. Orphan recovery now
+                // runs only on an explicit window_recover from HelperClient or an opt-in layout.
                 AppDomain.CurrentDomain.ProcessExit += delegate { Overlay.RestoreSystemCursor(false); };
             }
 
@@ -294,7 +297,7 @@ namespace DshComputerUse
                 case "window_recover": Windows.RecoverCards(false); Overlay.RestoreSystemCursor(true); return null;
                 case "background": return Windows.Background(Args.Bool(r, "tray", true));
                 case "tray_restore": return Tray.Restore(Args.Str(r, "exe", ""));
-                case "card_opacity": CardLayer.SetOpacity(Args.Int(r, "opacity", 100)); return null;
+                case "card_opacity": return Windows.Layout(r, "opacity");
                 case "foreground": return Windows.Describe(Native.GetForegroundWindow());
                 case "window_at": return Windows.At(Args.Int(r, "x", 0), Args.Int(r, "y", 0));
                 case "popups": return Uia.PopupRects(r);
@@ -314,7 +317,12 @@ namespace DshComputerUse
                     if (Args.Has(r, "pid") && (Native.GetWindowThreadProcessId(focusHwnd, out focusPid) == 0 || focusPid != Convert.ToUInt32(r["pid"])))
                         throw new Exception("window no longer belongs to the original process");
                     return Windows.Focus(focusHwnd);
-                case "window_cmd": return Windows.Command(new IntPtr(Convert.ToInt64(r["hwnd"])), Args.Str(r, "op", ""));
+                case "window_cmd":
+                    if (Args.Has(r, "cycle")) {
+                        if (Args.Str(r, "op", "") != "minimize" || Args.Str(r, "mode", "") != "minimize") throw new Exception("Invalid layout command");
+                        return Windows.Layout(r, "apply");
+                    }
+                    return Windows.Command(new IntPtr(Convert.ToInt64(r["hwnd"])), Args.Str(r, "op", ""));
                 case "apps": return Apps.Search(Args.Str(r, "query", ""), Args.Int(r, "limit", 8));
                 case "launch": return Apps.Launch(r);
                 case "open_url": return Apps.OpenUrl(Args.Str(r, "url", ""));
@@ -352,8 +360,8 @@ namespace DshComputerUse
                 case "overlay_press": Overlay.PressFromHost(Args.Str(r, "action", "")); return null;
                 case "overlay_waiting": Overlay.SetWaiting(Args.Bool(r, "waiting", false), Args.Bool(r, "continued", false)); return null;
                 case "overlay_phase": Overlay.SetPhase(Args.Str(r, "phase", ""), Args.Str(r, "detail", "")); return null;
-                case "window_card": CardLayer.SetOpacity(Args.Int(r, "opacity", 100)); return Windows.Card(new IntPtr(Convert.ToInt64(r["hwnd"])), Args.Int(r, "x", 0), Args.Int(r, "y", 0), Args.Int(r, "width", 0), Args.Int(r, "height", 0));
-                case "window_uncard": return Windows.Uncard(new IntPtr(Convert.ToInt64(r["hwnd"])));
+                case "window_card": return Windows.Layout(r, "apply");
+                case "window_uncard": return Windows.Layout(r, "restore");
                 case "overlay_status": Overlay.Status(Args.Str(r, "status", "")); return null;
                 case "pet_update": Overlay.PetUpdate(Args.Str(r, "thinking", ""), Args.Str(r, "reply", ""), Args.Strs(r, "steps"), Args.Int(r, "total", 0)); return null;
                 case "pet_debug": Overlay.BarDebug(Args.Bool(r, "menu", false), Args.Str(r, "hover", ""), Args.Bool(r, "expand", false)); return new Dictionary<string, object> { { "pumpFrames", Overlay.pumpFrames }, { "kicks", Overlay.pumpKicks }, { "run", Overlay.PumpRunning }, { "transient", Overlay.Transient }, { "petEx", Overlay.PetHwnd != IntPtr.Zero ? Native.GetWindowLong(Overlay.PetHwnd, -20) : 0 }, { "petRect", PetRect() }, { "healed", PassThrough.Healed }, { "petHwnd", Overlay.PetHwnd.ToInt64() } };

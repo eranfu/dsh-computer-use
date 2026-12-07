@@ -28,7 +28,16 @@ namespace DshComputerUse
      */
     internal static class CardLayer
     {
-        public static IntPtr Hwnd = IntPtr.Zero;
+        // Window numbers can be recycled while the hover timer is alive. Never expose
+        // the cached number after the original layout marker disappears.
+        sealed class Attachment {
+            public IntPtr Window;
+            public Func<bool> StillOwned;
+        }
+        static volatile Attachment attachment;
+        public static IntPtr Hwnd {
+            get { var card = attachment; return card != null && card.StillOwned() ? card.Window : IntPtr.Zero; }
+        }
         static int originalEx;
         /** Resting alpha of the card (see-through); it turns opaque while the pointer rests on it. */
         static byte alpha = 255;
@@ -85,11 +94,11 @@ namespace DshComputerUse
         }
 
         /** The card becomes a (fully opaque) layered window so its alpha can be dropped instantly. */
-        public static void Attach(IntPtr hwnd)
+        public static void Attach(IntPtr hwnd, Func<bool> stillOwned)
         {
             if (Hwnd == hwnd) return;
             Detach();
-            Hwnd = hwnd;
+            attachment = new Attachment { Window = hwnd, StillOwned = stillOwned };
             originalEx = Native.GetWindowLong(hwnd, -20);
             Native.SetWindowLong(hwnd, -20, originalEx | 0x80000);
             lock (Gate) { hot = false; enteredAt = DateTime.MaxValue; Native.SetLayeredWindowAttributes(hwnd, 0, Current(), 2); }
@@ -98,7 +107,7 @@ namespace DshComputerUse
         public static void Detach()
         {
             var hwnd = Hwnd;
-            Hwnd = IntPtr.Zero;
+            attachment = null;
             lock (Gate) {
                 if (hwnd != IntPtr.Zero && Native.IsWindow(hwnd)) Native.SetWindowLong(hwnd, -20, originalEx);
             }
@@ -204,7 +213,7 @@ namespace DshComputerUse
                 lock (Gate)
                 {
                     hiding--;
-                    if (hiding == 0 && Native.IsWindow(hwnd)) Native.SetLayeredWindowAttributes(hwnd, 0, Current(), 2);
+                    if (hiding == 0 && Hwnd == hwnd && Native.IsWindow(hwnd)) Native.SetLayeredWindowAttributes(hwnd, 0, Current(), 2);
                 }
             }
         }
@@ -2217,9 +2226,9 @@ namespace DshComputerUse
                 menuItems.Add(new[] { "input", "pencil", input != null ? "关闭输入框" : "输入新指令", "", "1" });
                 menuItems.Add(new[] { "sketch", "ink", sketch != null ? "结束圈画" : "圈画屏幕告诉 AI", "", pick != null || demo ? "0" : "1" });
                 menuItems.Add(new[] { "demo", "hand", demo ? "示范完了，交给 AI" : "示范给 AI 看", "", pick != null ? "0" : "1" });
-                menuItems.Add(new[] { "open_host", "window", "打开 DeepSeek Harness 窗口", "", "1" });
+                menuItems.Add(new[] { "open_host", "window", "恢复 DSH 窗口布局", "", "1" });
                 menuItems.Add(new[] { "-", "", "", "", "0" });
-                menuItems.Add(new[] { "stop", "stop", "停止控制并回到 DSH", "", "1" });
+                menuItems.Add(new[] { "stop", "stop", "停止控制", "", "1" });
             }
             float itemH = 36f * s, menuPad = 6f * s, menuW = 236f * s;
             float menuH = 0;
